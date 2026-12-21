@@ -6,8 +6,7 @@
 class XboxController : public IController {
     public:
 	void begin() override;
-	void onReport45(int slot, const uint8_t *rep, bool fresh,
-			uint8_t bodyTlen) override;
+	void onInput(int slot, bool fresh) override;
 	void task() override;
 	bool dynamicMount() const override
 	{

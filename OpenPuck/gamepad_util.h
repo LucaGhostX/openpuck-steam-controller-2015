@@ -52,6 +52,25 @@ void steamPadsToTouch(uint32_t b, uint16_t touchH, int16_t lpx, int16_t lpy,
 		      int16_t rpx, int16_t rpy, uint16_t *lx, uint16_t *ly,
 		      uint16_t *rx, uint16_t *ry);
 
+// DS4/DualSense only: right grip temporarily converts the entire left pad
+// into a single Sony touch contact, with radial disk-to-rectangle mapping.
+// Keep the left-grip quick click.
+struct PsLeftTouch {
+ uint32_t buttons;
+ bool contact;
+ uint16_t x, y;
+};
+PsLeftTouch psLeftTouch(const PuckInput &in, uint16_t height);
+extern uint8_t g_psDualTouch;
+struct PsTouchFrame {
+ uint32_t buttons;
+ bool dual, left, right;
+ bool rightModifier;
+ uint16_t lx, ly, rx, ry;
+};
+PsTouchFrame psTouchFrame(const PuckInput &in, uint16_t height);
+void psPackTouchFrame(uint8_t slot, uint8_t *pts, const PsTouchFrame &frame);
+
 // Trackpad -> analog stick blend (WebUI "map trackpad to joystick", g_padStick). A pad mapped to a stick
 // BLENDS with it rather than replacing it: while the pad is touched each axis reports whichever of the two
 // sources is deflected further from center (signed), so pad and stick stay usable at the same time. An

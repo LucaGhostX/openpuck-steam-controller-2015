@@ -1,56 +1,31 @@
+#include "battery.h"
 #include "mode_switch_pro.h"
+#include "imu_wire.h"
 #include "triton.h"
 #include "gamepad_util.h"
 #include "config.h"
 #include "haptics.h"
 #include "bonds.h"
-#include "rf_link.h"
+#include "input_state.h"
 #include "usb_mount.h"
 #include "usb_tx.h"
 #include <Adafruit_TinyUSB.h>
-#include <Adafruit_LittleFS.h>
-#include <InternalFileSystem.h>
 #include <Arduino.h>
 #include <string.h>
 #include <math.h>
-using namespace Adafruit_LittleFS_Namespace;
+
 
 SwitchProController g_switchPro;
 
-// Switch full-report (0x30) cadence: the 4 ms PC rate (lowest latency). The console integrates the 3 IMU samples
-// per report by sample COUNT at a fixed ~5 ms/sample, so slower cadences were once offered as drift fallbacks;
-// they are gone -- full rate is what everything ships with.
-// SC2 accel is +/-2g (16384/g); /4 -> the genuine Pro +/-8g (4096/g) the Switch cal expects
-#define SW_ACCEL_DIV 4
-
-// 0 = corrected gyro mapping (default, PR #189: roll x0.8, pitch/yaw x0.9 -- matches a genuine Pro Controller and
-// Steam mode); 1 = legacy mapping, the raw pre-#189 axes with no trim.
+// Keep the hardware-validated USB report cadence. The repeated three-sample
+// motion block still needs actual console timing/scale validation.
+// Retain the legacy configuration symbol for source compatibility.
 uint8_t g_swGyroLegacy = 0;
 
 // Persist the Switch Pro motion setting in its own tiny file so it never triggers a global-Cfg reset.
-#define SWPRO_CFG_FILE "/swprocfg.bin"
-void swProSaveCfg()
-{
-	// ver 0x02 = [ver][gyroLegacy]. ver 0x01 was [ver][rate][gyroScale x10]; both knobs are gone, so such a
-	// file is simply ignored on load (defaults win) rather than migrated.
-	uint8_t b[2] = { 0x02, g_swGyroLegacy };
-	InternalFS.remove(SWPRO_CFG_FILE);
-	File f(InternalFS);
-	if (f.open(SWPRO_CFG_FILE, FILE_O_WRITE)) {
-		f.write(b, sizeof b);
-		f.close();
-	}
-}
-static void swProLoadCfg()
-{
-	File f(InternalFS);
-	uint8_t b[2];
-	if (f.open(SWPRO_CFG_FILE, FILE_O_READ)) {
-		if (f.read(b, 2) == 2 && b[0] == 0x02)
-			g_swGyroLegacy = b[1] ? 1 : 0;
-		f.close();
-	}
-}
+
+void swProSaveCfg() {}
+static void swProLoadCfg() {}
 
 static const uint8_t SWPRO_HID_DESC[] = {
 	0x05, 0x01, 0x15, 0x00, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x30, 0x05, 0x01,
@@ -384,30 +359,7 @@ static void jcPackStick(uint8_t s[3], int16_t x, int16_t y)
 	s[2] = (uint8_t)((Y >> 4) & 0xFF);
 }
 
-// The Switch battery/connection byte (bat_con) is NOT a 0..8 value in the high nibble. Per hid-nintendo it is:
-//   bits[7:5] = battery capacity (0=empty .. 4=full), bit4 = charging, bit0 = host_powered (USB-powered).
-// A genuine pad therefore only ever emits the EVEN high-nibble levels 8/6/4/2/0 (full/medium/low/critical/empty)
-// -- the odd bit (bit4) is reserved for the charging flag. The old code packed a 0..8 value straight into the
-// high nibble, so any ODD level (1,3,5,7) set bit4 and the console showed the pad as "charging". Here we round
-// the percentage onto the genuine 5-level scale and return the ready-to-place EVEN nibble {0,2,4,6,8}.
-static uint8_t jcBatteryNibble(uint8_t bond)
-{
-	if (bond >= NSLOT)
-		return 0;
-	uint8_t pct = g_battery[bond];
-	uint8_t cap; // genuine 0..4 capacity
-	if (pct >= 70)
-		cap = 4; // full
-	else if (pct >= 50)
-		cap = 3; // medium
-	else if (pct >= 30)
-		cap = 2; // low
-	else if (pct >= 10)
-		cap = 1; // critical
-	else
-		cap = 0; // empty
-	return (uint8_t)(cap << 1); // -> 0,2,4,6,8 (even; leaves bit4 clear)
-}
+// Switch bat_con: bits 7:5 capacity, bit 4 charging, bit 0 host-powered.
 // Standard input-report prefix [0..11] (timer, battery/conn, 3 button bytes, both packed sticks, vibrator),
 // shared by the streamed 0x30 report and the 0x21 subcommand-reply reports the host reads during init.
 static void jcInputPrefix(uint8_t slot, uint8_t *out)
@@ -437,9 +389,9 @@ static void jcInputPrefix(uint8_t slot, uint8_t *out)
 		jc |= JC_BTN_L;
 	if (b & TB_RB)
 		jc |= JC_BTN_R;
-	if ((g_in[bond].lt >= SW_TRIG_ON) || (b & 0x8000000u))
+	if ((g_in[bond].lt > SW_TRIG_ON) || (b & 0x8000000u))
 		jc |= JC_BTN_ZL;
-	if ((g_in[bond].rt >= SW_TRIG_ON) || (b & 0x800000u))
+	if ((g_in[bond].rt > SW_TRIG_ON) || (b & 0x800000u))
 		jc |= JC_BTN_ZR;
 	if (b & TB_VIEW)
 		jc |= JC_BTN_PLUS;
@@ -471,13 +423,9 @@ static void jcInputPrefix(uint8_t slot, uint8_t *out)
 		jc |= codeToJc(g_qamMap, fA, fB, fX, fY);
 	out[0] = g_jcTimer[slot]++;
 
-	// bat_con byte: [7:5]=capacity, bit4=charging, bit0=host_powered (see jcBatteryNibble). The controllers are
-	// wireless (battery powered) from the console's view, so host_powered=0 -- setting it pins the pad the console
-	// treats as the wired/primary device in the charging state (the first-enumerated pad showing "charging, 100%").
-	// The charging flag reflects the controller's REAL EChargeState (2=charging); wireless pads report discharging
-	// (1) so it stays clear, but a pad genuinely on a charger will show the bolt correctly.
-	uint8_t chg = (bond < NSLOT && g_batteryState[bond] == 2) ? 0x10 : 0x00;
-	out[1] = (uint8_t)((jcBatteryNibble(bond) << 4) | chg);
+	// Host-powered and charging bits stay clear for the wireless AA source.
+	out[1] = battery::switchPro(bond < NSLOT ?
+				   g_in[bond].batteryPercent : battery::unknown);
 	out[2] = (uint8_t)(jc);
 	out[3] = (uint8_t)(jc >> 8);
 	out[4] = (uint8_t)(jc >> 16);
@@ -494,36 +442,16 @@ static void switchProBuild(uint8_t slot, uint8_t out[63])
 		jcBondOf(slot); // IMU data comes from the mapped controller
 	memset(out, 0, 63);
 	jcInputPrefix(slot, out);
-	// Gyro slot order follows hid-nintendo: raw+6 = ROLL, raw+8 = PITCH, raw+10 = YAW. Source routing (a proper
-	// rotation, det +1): SwitchX<-+gy, SwitchY<--gx, SwitchZ<-+gz.
-	//
-	// The accel MUST use the SAME signed permutation as the gyro. Steam reads the gyro raw and ignores this, but the
-	// Switch console FUSES accel (gravity) with gyro to anchor absolute orientation -- if the accel frame has the
-	// opposite handedness, the gravity-correction term points the wrong way and the attitude estimate latches into a
-	// rotated solution (intermittent ~45deg axis-mixing, per-unit roll bias, cleared only by a replug). So accel Y
-	// must be -ax to match the gyro's -gx pitch axis; resting gravity then lands cleanly on Switch Z (the up axis).
-	// The SC2 accelerometer is +/-2g full-scale (~16384 counts = 1g). The factory cal we present (sensitivity 0x4000)
-	// tells the Switch it's a genuine +/-8g Pro Controller (4096 counts = 1g), so divide by SW_ACCEL_DIV=4 to report
-	// ~1g. Without this the console reads gravity as ~4g, REJECTS the accel for drift correction (it must be linear
-	// accel, not gravity), and gyro roll error accumulates into a slow ~45deg lean. Gyro is left at native scale.
-	// accel X <- +ay, accel Y <- -ax, accel Z <- +az (signs match gyro)
-	int16_t aX = (int16_t)(g_in[bond].ay / SW_ACCEL_DIV);
-	int16_t aY = (int16_t)((-(int16_t)g_in[bond].ax) / SW_ACCEL_DIV);
-	int16_t aZ = (int16_t)(g_in[bond].az / SW_ACCEL_DIV);
-
-	int16_t groll = (int16_t)g_in[bond].gy;
-	int16_t gpitch = (int16_t)(-(int16_t)g_in[bond].gx);
-	int16_t gyaw = (int16_t)g_in[bond].gz;
-
-	// Sensitivity trim (PR #189), skipped in legacy mode (g_swGyroLegacy, panel-selectable):
-	//  - the physical yaw of the SC made the roll (or yaw, if facing a wall like on the Switch) move too fast in
-	//    Switch mode -> 80%. int32 for the multiply so it cannot overflow.
-	//  - pitch/yaw were also a little off -> 90% matches a genuine Switch Pro Controller and Steam mode.
-	if (!g_swGyroLegacy) {
-		groll = (int16_t)(((int32_t)groll * 4) / 5);
-		gpitch = (int16_t)(((int32_t)gpitch * 9) / 10);
-		gyaw = (int16_t)(((int32_t)gyaw * 9) / 10);
-	}
+	// Retain the OpenPuck axis rotation, but convert SC1's physical units
+	// to the advertised Switch factory calibration. The old SC2-specific
+	// empirical 80/90% trims are not a calibration of the 2015 sensor.
+	const auto &in = g_in[bond];
+	int16_t aX = switchAccel(in.ay);
+	int16_t aY = switchAccel(imuNegate(in.ax));
+	int16_t aZ = switchAccel(in.az);
+	int16_t groll = switchGyro(in.gy);
+	int16_t gpitch = switchGyro(imuNegate(in.gx));
+	int16_t gyaw = switchGyro(in.gz);
 
 	for (int k = 0; k < 3; k++) {
 		int o = 12 + k * 12;
@@ -619,29 +547,10 @@ static void swCalFileName(uint8_t slot, char *out)
 }
 static void loadUserCal()
 {
-	for (int s = 0; s < NSLOT; s++) {
-		memset(g_userCal[s], 0xFF, sizeof g_userCal[s]);
-		char fn[16];
-		swCalFileName((uint8_t)s, fn);
-		File f(InternalFS);
-		if (f.open(fn, FILE_O_READ)) {
-			f.read(g_userCal[s], sizeof g_userCal[s]);
-			f.close();
-		}
-		g_userCalLoaded[s] = true;
-	}
+	memset(g_userCal, 0xff, sizeof g_userCal);
+	for (uint8_t s = 0; s < NSLOT; ++s) g_userCalLoaded[s] = true;
 }
-static void saveUserCal(uint8_t slot)
-{
-	char fn[16];
-	swCalFileName(slot, fn);
-	InternalFS.remove(fn);
-	File f(InternalFS);
-	if (f.open(fn, FILE_O_WRITE)) {
-		f.write(g_userCal[slot], sizeof g_userCal[slot]);
-		f.close();
-	}
-}
+static void saveUserCal(uint8_t) {}
 // jcSpiWrite runs in the USB ISR (via jcSet). NEVER do flash I/O here -- a blocking LittleFS erase/write in the
 // interrupt wedges USB + the RF poll and corrupts state (device drops into a bad state needing a replug). Only
 // update the RAM mirror and flag it dirty; task() (main loop) does the actual save, debounced so a calibration
@@ -908,16 +817,15 @@ void SwitchProController::begin()
 // Wake mouse (1 HID) is present in Switch mode, leaving CFG_TUD_HID-1 for the Pro Controller pool.
 uint8_t SwitchProController::maxSlots() const
 {
-	uint8_t cap = (uint8_t)(CFG_TUD_HID - 1);
-	return cap < NSLOT ? cap : (uint8_t)NSLOT;
+	return 1;
 }
 void SwitchProController::usbIdentity()
 {
-	USBDevice.setID(0x057E, 0x2009);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0220);
-	USBDevice.setManufacturerDescriptor("Nintendo Co., Ltd.");
-	USBDevice.setProductDescriptor("Pro Controller");
+	TinyUSBDevice.setID(0x057E, 0x2009);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0220);
+	TinyUSBDevice.setManufacturerDescriptor("Nintendo Co., Ltd.");
+	TinyUSBDevice.setProductDescriptor("Pro Controller");
 }
 void SwitchProController::beginPool()
 {
@@ -949,7 +857,7 @@ void SwitchProController::mountSlots(uint8_t k)
 		// prior session can't carry across the reconnect
 		hdrReset(u);
 		g_jcLastLo[u] = g_jcLastHi[u] = 0;
-		USBDevice.addInterface(g_swPro[u]);
+		TinyUSBDevice.addInterface(g_swPro[u]);
 	}
 }
 void SwitchProController::task()

@@ -2,6 +2,7 @@
 .idea
 *.log
 *.json
+!/build-dependencies.json
 tmp/
 build/
 release_assets/
@@ -11,3 +12,16 @@ __pycache__/
 
 # generated build-provenance header (gen_version.sh); never commit
 OpenPuck/git_version.h
+
+# Pico port local-only material
+/reference/
+/secrets/
+/.toolchain/
+*.uf2
+
+# Private local development files (never commit)
+/local/
+
+# Verified, generated project-local dependency cache
+/third_party/OpenPuckMbedTLS/
+/third_party/.cache/

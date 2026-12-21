@@ -1,16 +1,21 @@
+// Motion protocol references: SDL, DsHidMini and RPCS3.
+// Independent conversion and touch mapping; see NOTICE.md and README.md.
 #include "gamepad_util.h"
 #include "triton.h"
+#include "imu_wire.h"
 #include "config.h"
 #include "haptics.h"
 #include "bonds.h"
+#include <math.h>
 
 PsImuFrame psImuFromSteam(const PuckInput &in)
 {
-	PsImuFrame out = { in.gx, in.gz, (int16_t)(-in.gy),
-			   in.ax, in.az, (int16_t)(-in.ay) };
+	PsImuFrame out = { sonyGyro(in.gx), sonyGyro(in.gz), sonyGyro(imuNegate(in.gy)),
+			   sonyAccel(in.ax), sonyAccel(in.az), sonyAccel(imuNegate(in.ay)) };
 	return out;
 }
 
+uint8_t g_psDualTouch = PS_TOUCH_SINGLE;
 static bool g_psPadClickDown[NSLOT] = {};
 static unsigned long g_psPadClickReplyMs[NSLOT] = {};
 
@@ -39,15 +44,16 @@ void psPadClickEdge(uint8_t slot, bool pressed)
 void psNeutralCalib(uint8_t *buf)
 {
 	// Payload offsets = kernel buf[] index minus 1. buf[0..5] gyro bias stays zero (caller memset). Symmetric
-	// ranges -> non-zero divisors on the host.
-	le16(buf + 6, 2844);
-	le16(buf + 8, -2844); // gyro pitch +/-
-	le16(buf + 10, 2844);
-	le16(buf + 12, -2844); // gyro yaw +/-
-	le16(buf + 14, 2844);
-	le16(buf + 16, -2844); // gyro roll +/-
-	le16(buf + 18, 2844);
-	le16(buf + 20, 2844); // gyro speed +/- (sum != 0)
+	// ranges -> non-zero divisors on the host. 16000 counts per 1000 deg/s
+	// matches the raw output scale, including SDL's uncalibrated fallback.
+	le16(buf + 6, 16000);
+	le16(buf + 8, -16000); // gyro pitch +/-
+	le16(buf + 10, 16000);
+	le16(buf + 12, -16000); // gyro yaw +/-
+	le16(buf + 14, 16000);
+	le16(buf + 16, -16000); // gyro roll +/-
+	le16(buf + 18, 1000);
+	le16(buf + 20, 1000); // gyro speed +/- (sum != 0)
 	le16(buf + 22, 8192);
 	le16(buf + 24, -8192); // accel X +/-
 	le16(buf + 26, 8192);
@@ -191,6 +197,10 @@ static void touchPackStatefulPoint(uint8_t stateSlot, uint8_t *base, int finger,
 	if (touch) {
 		if (!st.down || st.source != source) {
 			st.id = (uint8_t)((st.id + 1u) & 0x7Fu);
+            // Two simultaneously active contacts must have different IDs.
+            const auto &other = g_touchState[stateSlot][1-finger];
+            if (other.down && st.id == other.id)
+                st.id = uint8_t((st.id + 1u) & 0x7Fu);
 			st.source = source;
 		}
 		st.down = true;
@@ -330,6 +340,92 @@ uint32_t psButtonsFromSteam(uint32_t raw)
 		psOrBackCode(&b, g_back[3]);
 	return b;
 }
+// Radial disk-to-square map: retain normalized angle and distance from
+// center, but extend each ray to the rectangular touch surface boundary.
+// This makes corners reachable at the physical circular pad's diagonals.
+// Reach the full rectangle at 86% of the nominal physical radius.
+// Clamp samples beyond that radius; no acceleration or inertia.
+static constexpr float PS_TOUCH_ACTIVE_RADIUS = 0.86f;
+static void psMapCircularPad(int16_t rawX, int16_t rawY, uint16_t height,
+                             uint16_t &outX, uint16_t &outY)
+{
+ const float x = rawX / (rawX < 0 ? 32768.0f : 32767.0f);
+ const float y = rawY / (rawY < 0 ? 32768.0f : 32767.0f);
+ const float major = fmaxf(fabsf(x), fabsf(y));
+ float sx = 0.0f, sy = 0.0f;
+ if (major > 0.0f) {
+  const float radius = fminf(1.0f, sqrtf(x*x + y*y) / PS_TOUCH_ACTIVE_RADIUS);
+  sx = (x / major) * radius;
+  sy = (y / major) * radius;
+ }
+ outX = (uint16_t)lroundf((sx + 1.0f) * 0.5f * (TOUCH_PAD_W - 1));
+ outY = (uint16_t)lroundf((1.0f - sy) * 0.5f * (height - 1));
+}
+
+PsLeftTouch psLeftTouch(const PuckInput &in, uint16_t height)
+{
+ PsLeftTouch out{psButtonsFromSteam(in.buttons), false, 0, 0};
+ if (!(in.buttons & TB_R4))
+  return out;
+ out.buttons &= ~(TB_DUP | TB_DDN | TB_DLF | TB_DRT);
+ const bool touching = (in.buttons & TB_LPADT) != 0;
+ // A legacy SC2015 stick press may also set the left-pad click bit.
+ // Without pad contact, it must never generate a Sony touch or click.
+ out.contact = touching;
+ if (touching) {
+  if (in.buttons & TB_LPADC)
+   out.buttons |= TB_TOUCH;
+  psMapCircularPad(in.lpx, in.lpy, height, out.x, out.y);
+ }
+ return out;
+}
+
+PsTouchFrame psTouchFrame(const PuckInput &in, uint16_t height)
+{
+ if (g_psDualTouch == PS_TOUCH_SINGLE) {
+  const auto p = psLeftTouch(in,height);
+  return {p.buttons,false,p.contact,false,false,p.x,p.y,0,0};
+ }
+ const bool separate = psTouchSeparateGrips(g_psDualTouch);
+ const bool right = psTouchRightModifier(g_psDualTouch, in.buttons);
+ const bool left = separate ? bool(in.buttons & (g_psDualTouch == PS_TOUCH_CROSSED ? TB_R4 : TB_L4)) : right;
+ // Shared mode keeps the existing left-grip Sony click; separate mode
+ // consumes the left grip as a modifier even when no finger is on the pad.
+ const uint32_t consumed = (separate ? TB_L4 : 0u) | TB_R4;
+ PsTouchFrame p{psButtonsFromSteam(in.buttons & ~consumed),left || right,
+                left && bool(in.buttons & TB_LPADT),
+                right && bool(in.buttons & TB_RPADT),right,0,0,0,0};
+ if (left) p.buttons &= ~(TB_DUP | TB_DDN | TB_DLF | TB_DRT);
+ if (right) p.buttons &= ~TB_R3;
+ if (p.left) psMapCircularPad(in.lpx,in.lpy,height,p.lx,p.ly);
+ if (p.right) psMapCircularPad(in.rpx,in.rpy,height,p.rx,p.ry);
+ if ((p.left && (in.buttons & TB_LPADC)) ||
+     (p.right && (in.buttons & TB_RPADC))) p.buttons |= TB_TOUCH;
+ return p;
+}
+void psPackTouchFrame(uint8_t slot, uint8_t *pts, const PsTouchFrame &p)
+{
+ if (!p.dual || slot >= NSLOT) {
+  touchPackPadsStateful(slot,pts,p.left,p.right,p.lx,p.ly,p.rx,p.ry);
+  return;
+ }
+ // Keep surviving contacts in their original slots as the other finger lifts.
+ // A new lone contact starts in slot zero, as on the original controller.
+ auto &s = g_touchState[slot];
+ bool left[2]{}, right[2]{};
+ for (int i=0;i<2;++i) {
+  left[i]=s[i].down && s[i].source==1 && p.left;
+  right[i]=s[i].down && s[i].source==2 && p.right;
+ }
+ if (p.left && !left[0] && !left[1]) left[right[0]?1:0]=true;
+ if (p.right && !right[0] && !right[1]) right[left[0]?1:0]=true;
+ for (int i=0;i<2;++i) {
+  if (left[i]) touchPackStatefulPoint(slot,pts,i,true,1,p.lx,p.ly);
+  else if (right[i]) touchPackStatefulPoint(slot,pts,i,true,2,p.rx,p.ry);
+  else touchPackStatefulPoint(slot,pts,i,false,0,0,0);
+ }
+}
+
 // DualSense / DS4 buttons[1]: L1..R3, Create(Share), Options(Start). The analog trigger values come from
 // the per-slot `g_in[slot]` (pass lt/rt explicitly so a single shoulder byte never leaks across slots).
 uint8_t psShouldersByte(uint32_t b, uint8_t lt, uint8_t rt)

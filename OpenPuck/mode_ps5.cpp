@@ -172,17 +172,13 @@ static ps5_setcb_t const PS5_SETCB[NSLOT] = { ps5Set0, ps5Set1, ps5Set2,
 // usbSlot drives the per-HID sequence counter; bond is the controller whose decoded input feeds the report.
 static void ps5Build(uint8_t usbSlot, uint8_t slot, uint8_t out[63])
 {
-	uint32_t b = psButtonsFromSteam(g_in[slot].buttons);
+	const PsTouchFrame touch = psTouchFrame(g_in[slot], PS5_TOUCH_H);
+	uint32_t b = touch.buttons;
 	psPadClickEdge(slot, (b & (TB_LPADC | TB_RPADC)) != 0);
-	// A pad mapped to a stick must NOT also report as a touchpad contact -- the host would read the same
-	// finger twice (stick deflection AND a cursor drag).
-	bool lTouch = g_padStick[0] == PS_OFF &&
-		      ((b & TB_LPADT) || (b & TB_LPADC)),
-	     rTouch = g_padStick[1] == PS_OFF &&
-		      ((b & TB_RPADT) || (b & TB_RPADC));
 	memset(out, 0, 63);
 	int16_t lx, ly, rx, ry;
 	slotSticks(slot, &lx, &ly, &rx, &ry);
+	if (touch.rightModifier) rx = ry = 0;
 	out[0] = swStick(lx, false);
 	out[1] = swStick(ly, true);
 	out[2] = swStick(rx, false);
@@ -194,32 +190,15 @@ static void ps5Build(uint8_t usbSlot, uint8_t slot, uint8_t out[63])
 	out[7] = psHatNibble(b) | psFaceNibble(b);
 	out[8] = psShouldersByte(b, g_in[slot].lt, g_in[slot].rt);
 	out[9] = ((b & TB_STEAM) ? 0x01 : 0) |
-		 ((b & TB_TOUCH || b & TB_LPADC || b & TB_RPADC) ? 0x02 : 0) |
+		 ((b & TB_TOUCH) ? 0x02 : 0) |
 		 ((b & TB_MUTE) ? 0x04 : 0);
-	out[15] = g_in[slot].gx & 0xFF;
-	out[16] = g_in[slot].gx >> 8;
-	out[17] = g_in[slot].gz & 0xFF;
-	out[18] = g_in[slot].gz >> 8;
-	out[19] = (-g_in[slot].gy) & 0xFF;
-	out[20] = (-g_in[slot].gy) >> 8;
-	out[21] = g_in[slot].ax & 0xFF;
-	out[22] = g_in[slot].ax >> 8;
-	out[23] = g_in[slot].ay & 0xFF;
-	out[24] = g_in[slot].ay >> 8;
-	out[25] = g_in[slot].az & 0xFF;
-	out[26] = g_in[slot].az >> 8;
 	// SDL treats the normal DualSense 32-bit sensor timestamp as ~1/3 us ticks.
 	uint32_t ps5SensorTimestamp = g_in[slot].imuTimestampUs * 3u;
 	out[27] = (uint8_t)(ps5SensorTimestamp & 0xFF);
 	out[28] = (uint8_t)((ps5SensorTimestamp >> 8) & 0xFF);
 	out[29] = (uint8_t)((ps5SensorTimestamp >> 16) & 0xFF);
 	out[30] = (uint8_t)((ps5SensorTimestamp >> 24) & 0xFF);
-	uint16_t tlx, tly, trx, trry;
-	steamPadsToTouch(b, PS5_TOUCH_H, g_in[slot].lpx, g_in[slot].lpy,
-			 g_in[slot].rpx, g_in[slot].rpy, &tlx, &tly, &trx,
-			 &trry);
-	touchPackPadsStateful(slot, out + 32, lTouch, rTouch, tlx, tly, trx,
-			      trry);
+	psPackTouchFrame(slot, out + 32, touch);
 	out[52] = PS5_STATUS_USB;
 	PsImuFrame imu = psImuFromSteam(g_in[slot]);
 	le16(out + 15, imu.gx);
@@ -237,17 +216,15 @@ void Ps5Controller::begin()
 // HID budget: clean PS modes have no wake mouse (CFG_TUD_HID slots); normal PS5 keeps the wake mouse (1 HID).
 uint8_t Ps5Controller::maxSlots() const
 {
-	uint8_t cap = modeIsCleanPS(g_usbMode) ? (uint8_t)CFG_TUD_HID :
-						 (uint8_t)(CFG_TUD_HID - 1);
-	return cap < NSLOT ? cap : (uint8_t)NSLOT;
+	return 1;
 }
 void Ps5Controller::usbIdentity()
 {
-	USBDevice.setID(0x054C, 0x0CE6);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0110);
-	USBDevice.setManufacturerDescriptor("Sony Interactive Entertainment");
-	USBDevice.setProductDescriptor("DualSense Wireless Controller");
+	TinyUSBDevice.setID(0x054C, 0x0CE6);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0110);
+	TinyUSBDevice.setManufacturerDescriptor("Sony Interactive Entertainment");
+	TinyUSBDevice.setProductDescriptor("DualSense Wireless Controller");
 }
 // One-time: create the DualSense HID pool and lock instance indices (wake mouse, if any, was begun first).
 void Ps5Controller::beginPool()
@@ -265,7 +242,7 @@ void Ps5Controller::beginPool()
 void Ps5Controller::mountSlots(uint8_t k)
 {
 	for (uint8_t u = 0; u < k; u++)
-		USBDevice.addInterface(g_ps5[u]);
+		TinyUSBDevice.addInterface(g_ps5[u]);
 }
 void Ps5Controller::task()
 {

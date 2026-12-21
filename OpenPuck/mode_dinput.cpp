@@ -242,18 +242,17 @@ void DInputController::begin()
 }
 uint8_t DInputController::maxSlots() const
 {
-	uint8_t cap = (uint8_t)(CFG_TUD_HID - 1); // wake mouse holds HID 0
-	return cap < NSLOT ? cap : (uint8_t)NSLOT;
+	return 1;
 }
 void DInputController::usbIdentity()
 {
 	// Deliberately NOT a cloned identity: nothing about DirectInput keys off VID/PID, and a generic ID keeps
 	// Steam Input / the console whitelists from claiming the device
-	USBDevice.setID(0x1209, 0x4F50);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0100);
-	USBDevice.setManufacturerDescriptor("OpenPuck");
-	USBDevice.setProductDescriptor("OpenPuck Joystick");
+	TinyUSBDevice.setID(0x1209, 0x4F50);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0100);
+	TinyUSBDevice.setManufacturerDescriptor("OpenPuck");
+	TinyUSBDevice.setProductDescriptor("OpenPuck Joystick");
 }
 void DInputController::beginPool()
 {
@@ -267,7 +266,7 @@ void DInputController::beginPool()
 void DInputController::mountSlots(uint8_t k)
 {
 	for (uint8_t u = 0; u < k; u++)
-		USBDevice.addInterface(g_di[u]);
+		TinyUSBDevice.addInterface(g_di[u]);
 }
 void DInputController::task()
 {

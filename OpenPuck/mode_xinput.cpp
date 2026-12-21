@@ -1,3 +1,4 @@
+#include "port_irq.h"
 // One wired Xbox 360 pad, independent of RF controller joins and departures.
 #include "mode_xinput.h"
 #include "xinput_auth.h"
@@ -45,8 +46,8 @@ struct XiState {
 	uint8_t claimedInterfaces;
 	uint8_t rhport;
 	uint8_t latest[20];
-	CFG_TUD_MEM_ALIGN uint8_t inBuf[32];
-	CFG_TUD_MEM_ALIGN uint8_t outBuf[32];
+	alignas(4) uint8_t inBuf[32];
+	alignas(4) uint8_t outBuf[32];
 	volatile uint16_t rumbleLow, rumbleHigh;
 	volatile unsigned long rumbleMs;
 	volatile bool rumblePending;
@@ -68,8 +69,7 @@ static void xiNeutral(uint8_t *report)
 // Only used before attach or after TinyUSB has cancelled endpoint DMA.
 static void xiClear(void)
 {
-	uint32_t pm = __get_PRIMASK();
-	__disable_irq();
+	uint32_t pm = save_and_disable_interrupts();
 	if (g_xi.inUse && g_xi.bond >= 0)
 		g_stopBonds |= 1u << g_xi.bond;
 	g_xiGeneration++;
@@ -78,7 +78,7 @@ static void xiClear(void)
 	xiNeutral(g_xi.latest);
 	xiNeutral(g_xi.inBuf);
 	g_xi.neutralPending = true;
-	__set_PRIMASK(pm);
+	restore_interrupts(pm);
 	xinputAuthReset();
 }
 
@@ -208,15 +208,14 @@ static bool xi_xfer(uint8_t rhport, uint8_t ep, xfer_result_t result,
 }
 
 static const usbd_class_driver_t g_xiDriver = {
-#if CFG_TUSB_DEBUG >= 2
 	.name = "XINPUT",
-#endif
 	.init = xi_init,
 	.deinit = xi_deinit,
 	.reset = xi_reset,
 	.open = xi_open,
 	.control_xfer_cb = xi_ctrl,
 	.xfer_cb = xi_xfer,
+	.xfer_isr = nullptr,
 	.sof = NULL
 };
 
@@ -271,13 +270,12 @@ static void xinputSend(uint8_t slot, uint32_t generation, uint16_t buttons,
 	report[11] = rx >> 8;
 	report[12] = ry & 0xFF;
 	report[13] = ry >> 8;
-	uint32_t pm = __get_PRIMASK();
-	__disable_irq();
+	uint32_t pm = save_and_disable_interrupts();
 	if (g_xiGeneration == generation && g_xi.bond == slot) {
 		memcpy(g_xi.latest, report, sizeof report);
 		g_xi.txPending = true;
 	}
-	__set_PRIMASK(pm);
+	restore_interrupts(pm);
 }
 
 // usbTxPump calls this from the loop with the USB priority-inversion guard.
@@ -301,10 +299,9 @@ static void xiTxDrain(void)
 	    (!g_xi.txPending && !g_xi.neutralPending) ||
 	    usbd_edpt_busy(rhport, 0x81) || !usbd_edpt_claim(rhport, 0x81))
 		return;
-	uint32_t pm = __get_PRIMASK();
-	__disable_irq();
+	uint32_t pm = save_and_disable_interrupts();
 	if (generation != g_xiGeneration) {
-		__set_PRIMASK(pm);
+		restore_interrupts(pm);
 		usbd_edpt_release(rhport, 0x81);
 		return;
 	}
@@ -316,17 +313,16 @@ static void xiTxDrain(void)
 		memcpy(g_xi.inBuf, g_xi.latest, sizeof g_xi.latest);
 		g_xi.txPending = false;
 	}
-	__set_PRIMASK(pm);
+	restore_interrupts(pm);
 	if (!usbd_edpt_xfer(rhport, 0x81, g_xi.inBuf, 20)) {
-		pm = __get_PRIMASK();
-		__disable_irq();
+		pm = save_and_disable_interrupts();
 		if (generation == g_xiGeneration) {
 			if (neutral)
 				g_xi.neutralPending = true;
 			else
 				g_xi.txPending = true;
 		}
-		__set_PRIMASK(pm);
+		restore_interrupts(pm);
 		usbd_edpt_release(rhport, 0x81);
 	}
 }
@@ -369,9 +365,10 @@ static uint16_t codeToXB(uint8_t c)
 	}
 }
 
-static void rfXboxGamepad(uint8_t slot, uint32_t generation, const uint8_t *r)
+static void xboxGamepad(uint8_t slot, uint32_t generation)
 {
-	uint32_t b = btnsOf(r);
+	const PuckInput &in = g_in[slot];
+	uint32_t b = in.buttons;
 	if (g_qamMap && (b & TB_QAM)) {
 		b &= ~(uint32_t)TB_QAM;
 		b |= tritonFromCode(g_qamMap);
@@ -418,12 +415,7 @@ static void rfXboxGamepad(uint8_t slot, uint32_t generation, const uint8_t *r)
 		btn |= codeToXB(g_back[2]);
 	if (b & TB_R5)
 		btn |= codeToXB(g_back[3]);
-	uint8_t lt = trigU8(u16off(r, 4)), rt = trigU8(u16off(r, 6));
-	// Remapped triggers pull the analog byte full; they have no button bit.
-	if (b & TB_L2)
-		lt = 0xFF;
-	if (b & TB_R2)
-		rt = 0xFF;
+	uint8_t lt = in.lt, rt = in.rt;
 	const uint8_t bc[4] = { g_back[0], g_back[1], g_back[2], g_back[3] };
 	const uint32_t bm[4] = { TB_L4, TB_R4, TB_L5, TB_R5 };
 	for (int i = 0; i < 4; i++) {
@@ -434,11 +426,8 @@ static void rfXboxGamepad(uint8_t slot, uint32_t generation, const uint8_t *r)
 		else if (bc[i] == 20)
 			rt = 0xFF;
 	}
-	int16_t lx = (int16_t)s16off(r, 8), ly = (int16_t)s16off(r, 10),
-		rx = (int16_t)s16off(r, 12), ry = (int16_t)s16off(r, 14);
-	padStickBlend(b, (int16_t)s16off(r, 16), (int16_t)s16off(r, 18),
-		      (int16_t)s16off(r, 22), (int16_t)s16off(r, 24), &lx, &ly,
-		      &rx, &ry);
+	int16_t lx, ly, rx, ry;
+	slotSticks(slot, &lx, &ly, &rx, &ry);
 	xinputSend(slot, generation, btn, lt, rt, lx, ly, rx, ry);
 }
 
@@ -451,8 +440,7 @@ static bool xiBondAlive(int slot, unsigned long now)
 
 static void xiDisconnect(unsigned long now)
 {
-	uint32_t pm = __get_PRIMASK();
-	__disable_irq();
+	uint32_t pm = save_and_disable_interrupts();
 	int slot = g_xi.bond;
 	if (slot >= 0 && !xiBondAlive(slot, now)) {
 		g_stopBonds |= 1u << slot;
@@ -464,19 +452,19 @@ static void xiDisconnect(unsigned long now)
 		g_xi.neutralPending = true;
 		xiNeutral(g_xi.latest);
 	}
-	__set_PRIMASK(pm);
+	restore_interrupts(pm);
 }
 
 void XboxController::usbIdentity()
 {
-	USBDevice.setID(0x045E, 0x028E);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0114);
-	USBDevice.setManufacturerDescriptor("\xc2\xa9Microsoft Corporation");
-	USBDevice.setProductDescriptor("Controller");
-	USBDevice.setSerialDescriptor(xinputAuthSerial());
-	USBDevice.setConfigurationAttribute(0xA0);
-	USBDevice.setConfigurationMaxPower(500);
+	TinyUSBDevice.setID(0x045E, 0x028E);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0114);
+	TinyUSBDevice.setManufacturerDescriptor("\xc2\xa9Microsoft Corporation");
+	TinyUSBDevice.setProductDescriptor("Controller");
+	TinyUSBDevice.setSerialDescriptor(xinputAuthSerial());
+	TinyUSBDevice.setConfigurationAttribute(0xA0);
+	TinyUSBDevice.setConfigurationMaxPower(500);
 	// Adafruit exposes no class setter; its callback returns mutable backing
 	// storage. Identity is set only while detached, before enumeration.
 	tusb_desc_device_t *device =
@@ -495,16 +483,13 @@ void XboxController::begin()
 	usbTxRegisterDrain(xiTxDrain);
 }
 
-void XboxController::onReport45(int slot, const uint8_t *rep, bool fresh,
-				uint8_t bodyTlen)
+void XboxController::onInput(int slot, bool fresh)
 {
-	if (slot < 0 || slot >= NSLOT || !rep || bodyTlen < 26 ||
-	    (rep[0] != 0x45 && rep[0] != 0x42))
+	if (slot < 0 || slot >= NSLOT)
 		return;
 	unsigned long now = millis();
 	xiDisconnect(now);
-	uint32_t pm = __get_PRIMASK();
-	__disable_irq();
+	uint32_t pm = save_and_disable_interrupts();
 	// rf_link also injects a synthetic neutral after 300ms of silence; it
 	// may release input, but must never acquire an inactive RF destination.
 	if (g_xi.inUse && g_xi.bond < 0 && fresh && xiBondAlive(slot, now) &&
@@ -516,17 +501,16 @@ void XboxController::onReport45(int slot, const uint8_t *rep, bool fresh,
 	}
 	bool selected = g_xi.bond == slot;
 	uint32_t generation = g_xiGeneration;
-	__set_PRIMASK(pm);
+	restore_interrupts(pm);
 	if (selected)
-		rfXboxGamepad((uint8_t)slot, generation, rep);
+		xboxGamepad((uint8_t)slot, generation);
 }
 
 void XboxController::task()
 {
 	unsigned long now = millis();
 	xiDisconnect(now);
-	uint32_t pm = __get_PRIMASK();
-	__disable_irq();
+	uint32_t pm = save_and_disable_interrupts();
 	uint8_t stops = g_stopBonds;
 	g_stopBonds = 0;
 	int slot = g_xi.bond;
@@ -539,7 +523,7 @@ void XboxController::task()
 	}
 	g_xi.rumblePending = false;
 	uint32_t generation = g_xiGeneration;
-	__set_PRIMASK(pm);
+	restore_interrupts(pm);
 	for (uint8_t s = 0; s < NSLOT; s++) {
 		if (stops & (1u << s))
 			hapticSteamRumble(0, 0, s);

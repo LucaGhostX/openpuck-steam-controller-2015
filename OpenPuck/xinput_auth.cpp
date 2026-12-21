@@ -25,7 +25,7 @@ static uint8_t g_response[46];
 static uint8_t g_responseLength;
 // EP0 owns this buffer until DATA/ACK or the next SETUP. The worker never
 // modifies it, even if a reset or new challenge arrives during crypto.
-CFG_TUD_MEM_ALIGN static uint8_t g_control[46];
+alignas(4) static uint8_t g_control[46];
 
 bool xinputAuthBusy()
 {

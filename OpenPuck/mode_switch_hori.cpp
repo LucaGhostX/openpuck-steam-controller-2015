@@ -112,9 +112,9 @@ static void switchBuildHoripad(uint8_t slot, uint8_t out[8])
 	if (b & TB_RB)
 		btn |= 0x20; // L, R
 	// ZL/ZR digital: trip on the analog threshold (activates early) OR the full-press click bit
-	if ((g_in[slot].lt >= SW_TRIG_ON) || (b & 0x8000000u))
+	if ((g_in[slot].lt > SW_TRIG_ON) || (b & 0x8000000u))
 		btn |= 0x40;
-	if ((g_in[slot].rt >= SW_TRIG_ON) || (b & 0x800000u))
+	if ((g_in[slot].rt > SW_TRIG_ON) || (b & 0x800000u))
 		btn |= 0x80;
 	if (b & TB_MENU)
 		btn |= 0x100;
@@ -185,16 +185,15 @@ void SwitchHoriController::begin()
 // Wake mouse (1 HID) is present in Switch mode, leaving CFG_TUD_HID-1 for the HORIPAD pool.
 uint8_t SwitchHoriController::maxSlots() const
 {
-	uint8_t cap = (uint8_t)(CFG_TUD_HID - 1);
-	return cap < NSLOT ? cap : (uint8_t)NSLOT;
+	return 1;
 }
 void SwitchHoriController::usbIdentity()
 {
-	USBDevice.setID(0x0F0D, 0x0092);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0210);
-	USBDevice.setManufacturerDescriptor("HORI CO.,LTD.");
-	USBDevice.setProductDescriptor("POKKEN CONTROLLER");
+	TinyUSBDevice.setID(0x0F0D, 0x0092);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0210);
+	TinyUSBDevice.setManufacturerDescriptor("HORI CO.,LTD.");
+	TinyUSBDevice.setProductDescriptor("POKKEN CONTROLLER");
 }
 void SwitchHoriController::beginPool()
 {
@@ -210,7 +209,7 @@ void SwitchHoriController::beginPool()
 void SwitchHoriController::mountSlots(uint8_t k)
 {
 	for (uint8_t u = 0; u < k; u++)
-		USBDevice.addInterface(g_switch[u]);
+		TinyUSBDevice.addInterface(g_switch[u]);
 }
 void SwitchHoriController::task()
 {

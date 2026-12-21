@@ -1,4 +1,8 @@
+// DS3 motion calibration reference: Nefarius/DsHidMini documentation.
+// See NOTICE.md and README.md; no third-party motion driver imported.
+#include "battery.h"
 #include "mode_ps3.h"
+#include "imu_wire.h"
 #include "triton.h"
 #include "gamepad_util.h"
 #include "config.h"
@@ -168,6 +172,17 @@ static uint16_t ds3GetReport(uint8_t rid, hid_report_type_t type, uint8_t *buf,
 	case 0xef: // echo the PS3's remembered byte at [7]
 		memcpy(r, report_ef, 64);
 		r[7] = g_byte6ef;
+		// Page A0 describes the virtual motion sensors, not the legacy B0 data.
+		// Nominal synthetic calibration: zero=512, -1g=399 (113 counts/g).
+		// Gyro zero=512, nominal middle trim. No physical device data copied.
+		if (g_byte6ef == 0xa0) {
+			constexpr uint16_t values[] = {512, 399, 512, 399,
+						       512, 399, 512, 127};
+			for (unsigned i = 0; i < 8; ++i) {
+				r[17 + 2 * i] = uint8_t(values[i] >> 8);
+				r[18 + 2 * i] = uint8_t(values[i]);
+			}
+		}
 		return emitFeature(buf, reqlen, r);
 	case 0xf8:
 		memcpy(r, report_f8, 64);
@@ -231,20 +246,6 @@ static void ds3SetReport(uint8_t rid, hid_report_type_t type, uint8_t const *b,
 			  (uint8_t)slot);
 }
 
-// SC2 IMU int16 (center 0) -> DS3 10-bit unsigned (center 511), little-endian on the wire (low byte first).
-// >>6 maps the full int16 swing onto roughly +/-512 around center; the PS3 applies its own calibration so
-// exact scale is not critical. Writes 2 bytes at out[0..1].
-static void ds3Imu(uint8_t *out, int16_t v)
-{
-	int32_t e = 511 + ((int32_t)v >> 6);
-	if (e < 0)
-		e = 0;
-	if (e > 1023)
-		e = 1023;
-	out[0] = (uint8_t)(e & 0xFF);
-	out[1] = (uint8_t)((e >> 8) & 0xFF);
-}
-
 // Build the 48-byte input-report PAYLOAD (the stack prepends report id 0x01 -> 49-byte Sixaxis report).
 // Offsets are the genuine report's rd[] minus one (rd[0] is the prepended id).
 static void ds3Build(uint8_t slot, uint8_t out[48])
@@ -306,16 +307,13 @@ static void ds3Build(uint8_t slot, uint8_t out[48])
 	out[24] = sqr ? 0xFF : 0;
 
 	// out[28..30] (rd[29..31]): genuine DS3 link/power state.
-	// 0x02 = plugged, 0x05 = full power, 0x10 = wired + rumble capable.
+	// Preserve wired link flags while reporting the source battery level.
 	out[28] = 0x02;
-	out[29] = 0x05;
+	out[29] = battery::ds3(g_in[slot].batteryPercent);
 	out[30] = 0x10;
 
-	// out[40..47] (rd[41..48]): accel X, accel Z, accel Y, gyro Z -- each 10-bit LE, center 511.
-	ds3Imu(out + 40, g_in[slot].ax);
-	ds3Imu(out + 42, g_in[slot].az);
-	ds3Imu(out + 44, g_in[slot].ay);
-	ds3Imu(out + 46, g_in[slot].gz);
+	// Preserve the existing motion mapping.
+	ds3Motion(out + 40, g_in[slot]);
 }
 
 // Neutral input report: centered sticks + IMU, no buttons. Streamed when no controller is linked so the PS3
@@ -328,20 +326,17 @@ static void ds3Neutral(uint8_t out[48])
 	out[28] = 0x02; // plugged
 	out[29] = 0x05; // full power
 	out[30] = 0x10; // wired + rumble capable
-	ds3Imu(out + 40, 0);
-	ds3Imu(out + 42, 0);
-	ds3Imu(out + 44, 0);
-	ds3Imu(out + 46, 0);
+	ds3Motion(out + 40, PuckInput{});
 }
 
 void Ps3Controller::usbIdentity()
 {
 	// Genuine Sixaxis / DualShock 3 identity. The PS3 recognises the pad by exactly this VID/PID.
-	USBDevice.setID(0x054C, 0x0268);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0100);
-	USBDevice.setManufacturerDescriptor("Sony");
-	USBDevice.setProductDescriptor("PLAYSTATION(R)3 Controller");
+	TinyUSBDevice.setID(0x054C, 0x0268);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0100);
+	TinyUSBDevice.setManufacturerDescriptor("Sony");
+	TinyUSBDevice.setProductDescriptor("PLAYSTATION(R)3 Controller");
 }
 
 // Static mount: present the single DS3 interface permanently (the setup() static path calls begin() then

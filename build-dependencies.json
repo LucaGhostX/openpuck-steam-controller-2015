@@ -1,0 +1,20 @@
+{
+  "arduino_cli": {
+    "version": "1.6.0",
+    "release": "https://github.com/arduino/arduino-cli/releases/tag/v1.6.0"
+  },
+  "rp2040_core": {
+    "id": "rp2040:rp2040",
+    "version": "5.6.0",
+    "index": "https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json",
+    "bundled": ["Adafruit TinyUSB Library", "Pico SDK", "ARM toolchain"]
+  },
+  "pio_usb": {
+    "name": "Pico PIO USB",
+    "version": "0.7.3"
+  },
+  "mbedtls": {
+    "version": "3.6.5",
+    "archive_sha256": "4a11f1777bb95bf4ad96721cac945a26e04bf19f57d905f241fe77ebeddf46d8"
+  }
+}

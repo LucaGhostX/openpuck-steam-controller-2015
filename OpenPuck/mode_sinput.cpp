@@ -1,3 +1,4 @@
+#include "battery.h"
 #include "mode_sinput.h"
 #include "triton.h"
 #include "gamepad_util.h"
@@ -5,7 +6,7 @@
 #include "haptics.h"
 #include "bonds.h"
 #include "identity.h"
-#include "rf_link.h" // g_battery / g_batteryState
+#include "input_state.h"
 #include "usb_mount.h"
 #include "usb_tx.h"
 #include <Adafruit_TinyUSB.h>
@@ -189,12 +190,8 @@ static void sinBuild(uint8_t bond, uint8_t out[SIN_REPLEN])
 	const PuckInput &in = g_in[bond];
 	uint32_t b = in.buttons;
 	memset(out, 0, SIN_REPLEN);
-	// EChargeState (0x43 body[0]): 2 = charging, 4 = charge complete; anything else reads as discharging.
-	uint8_t st = g_batteryState[bond];
-	out[0] = (st == 2) ?
-			 SIN_PLUG_CHARGING :
-			 ((st == 4) ? SIN_PLUG_CHARGED : SIN_PLUG_ON_BATTERY);
-	out[1] = g_battery[bond] > 100 ? 100 : g_battery[bond];
+	out[0] = SIN_PLUG_ON_BATTERY;
+	out[1] = battery::capacity(in.batteryPercent);
 	// Face-button bit order follows SDL's SINPUT_BUTTONMASK_* (east, south, north, west) -- the reference
 	// lib's struct declares south, east, west, north, and the two disagree. SDL is the consumer, and its
 	// order is the one that reads correctly on hardware (the other way round swaps A/B and X/Y).
@@ -331,18 +328,17 @@ void SInputController::begin()
 }
 uint8_t SInputController::maxSlots() const
 {
-	uint8_t cap = (uint8_t)(CFG_TUD_HID - 1); // wake mouse holds HID 0
-	return cap < NSLOT ? cap : (uint8_t)NSLOT;
+	return 1;
 }
 void SInputController::usbIdentity()
 {
 	// The generic SInput device ID SDL's SInput driver matches on (2E8A = Raspberry Pi, the VID Hand Held
 	// Legend register their gamepads under; 10C6 = generic SInput/HOJA gamepad).
-	USBDevice.setID(0x2E8A, 0x10C6);
-	USBDevice.setVersion(0x0200);
-	USBDevice.setDeviceVersion(0x0210);
-	USBDevice.setManufacturerDescriptor("OpenPuck");
-	USBDevice.setProductDescriptor("OpenPuck SInput");
+	TinyUSBDevice.setID(0x2E8A, 0x10C6);
+	TinyUSBDevice.setVersion(0x0200);
+	TinyUSBDevice.setDeviceVersion(0x0210);
+	TinyUSBDevice.setManufacturerDescriptor("OpenPuck");
+	TinyUSBDevice.setProductDescriptor("OpenPuck SInput");
 }
 void SInputController::beginPool()
 {
@@ -359,7 +355,7 @@ void SInputController::beginPool()
 void SInputController::mountSlots(uint8_t k)
 {
 	for (uint8_t u = 0; u < k; u++)
-		USBDevice.addInterface(g_sin[u]);
+		TinyUSBDevice.addInterface(g_sin[u]);
 }
 void SInputController::task()
 {

@@ -1,3 +1,4 @@
+#include "port_irq.h"
 #include "mode_xbox_og.h"
 #include "triton.h"
 #include "gamepad_util.h"
@@ -98,9 +99,9 @@ struct XboxOgSlot {
 	// EP0 IN owns this snapshot until the control transfer completes.
 	uint8_t control_in_buffer[sizeof(XboxOgInputReport)];
 	// The loop may replace this only while the interrupt IN endpoint is idle.
-	CFG_TUD_MEM_ALIGN uint8_t tx_buffer[XBOX_OG_PACKET_SIZE];
+	alignas(4) uint8_t tx_buffer[XBOX_OG_PACKET_SIZE];
 	// Interrupt OUT DMA owns this buffer between arm and completion.
-	CFG_TUD_MEM_ALIGN uint8_t output_buffer[XBOX_OG_PACKET_SIZE];
+	alignas(4) uint8_t output_buffer[XBOX_OG_PACKET_SIZE];
 	// EP0 OUT owns this buffer from SET_REPORT setup through its data stage.
 	uint8_t control_out_buffer[sizeof(XboxOgOutputReport)];
 
@@ -128,50 +129,46 @@ static void xboxOgNeutralReport(XboxOgInputReport &report)
 // both on the failure path).
 static void xboxOgClearSlot(void)
 {
-	uint32_t primask = __get_PRIMASK();
+	uint32_t primask = save_and_disable_interrupts();
 
-	__disable_irq();
 	g_xboxOgGeneration++;
 	memset(&g_xboxOgSlot, 0, sizeof g_xboxOgSlot);
 	g_xboxOgSlot.bond_slot = -1;
 	xboxOgNeutralReport(g_xboxOgSlot.latest_report);
-	__set_PRIMASK(primask);
+	restore_interrupts(primask);
 }
 
 static void xboxOgSnapshotReport(uint8_t *destination)
 {
-	uint32_t primask = __get_PRIMASK();
+	uint32_t primask = save_and_disable_interrupts();
 
-	__disable_irq();
 	memcpy(destination, &g_xboxOgSlot.latest_report,
 	       sizeof g_xboxOgSlot.latest_report);
-	__set_PRIMASK(primask);
+	restore_interrupts(primask);
 }
 
 static void xboxOgPublishReport(const XboxOgInputReport &report)
 {
-	uint32_t primask = __get_PRIMASK();
+	uint32_t primask = save_and_disable_interrupts();
 
-	__disable_irq();
 	memcpy(&g_xboxOgSlot.latest_report, &report, sizeof report);
 	g_xboxOgSlot.tx_pending = true;
-	__set_PRIMASK(primask);
+	restore_interrupts(primask);
 }
 
 static bool xboxOgPublishBondReport(const XboxOgInputReport &report, int slot,
 				    uint32_t generation)
 {
-	uint32_t primask = __get_PRIMASK();
+	uint32_t primask = save_and_disable_interrupts();
 	bool published = false;
 
-	__disable_irq();
 	if (g_xboxOgGeneration == generation &&
 	    g_xboxOgSlot.bond_slot == slot) {
 		memcpy(&g_xboxOgSlot.latest_report, &report, sizeof report);
 		g_xboxOgSlot.tx_pending = true;
 		published = true;
 	}
-	__set_PRIMASK(primask);
+	restore_interrupts(primask);
 	return published;
 }
 
@@ -184,13 +181,12 @@ static bool xboxOgApplyRumble(XboxOgSlot &slot, const uint8_t *data,
 
 	uint16_t low = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
 	uint16_t high = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
-	uint32_t primask = __get_PRIMASK();
+	uint32_t primask = save_and_disable_interrupts();
 
-	__disable_irq();
 	slot.rumble_low = low;
 	slot.rumble_high = high;
 	slot.rumble_pending = true;
-	__set_PRIMASK(primask);
+	restore_interrupts(primask);
 	return true;
 }
 
@@ -206,13 +202,12 @@ static void xboxOgRetryOutputRearm(void)
 		return;
 	if (usbd_edpt_xfer(0, endpoint, slot.output_buffer,
 			   sizeof slot.output_buffer)) {
-		uint32_t primask = __get_PRIMASK();
+		uint32_t primask = save_and_disable_interrupts();
 
-		__disable_irq();
 		if (g_xboxOgGeneration == generation && slot.in_use &&
 		    slot.endpoint_out == endpoint)
 			slot.output_rearm_pending = false;
-		__set_PRIMASK(primask);
+		restore_interrupts(primask);
 	} else {
 		usbd_edpt_release(0, endpoint);
 	}
@@ -452,27 +447,25 @@ static bool xboxOgXfer(uint8_t rhport, uint8_t endpoint, xfer_result_t result,
 	if (!usbd_edpt_xfer(rhport, g_xboxOgSlot.endpoint_out,
 			    g_xboxOgSlot.output_buffer,
 			    sizeof g_xboxOgSlot.output_buffer)) {
-		uint32_t primask = __get_PRIMASK();
+		uint32_t primask = save_and_disable_interrupts();
 
-		__disable_irq();
 		if (g_xboxOgSlot.in_use &&
 		    endpoint == g_xboxOgSlot.endpoint_out)
 			g_xboxOgSlot.output_rearm_pending = true;
-		__set_PRIMASK(primask);
+		restore_interrupts(primask);
 	}
 	return true;
 }
 
 static const usbd_class_driver_t g_xboxOgDriver = {
-#if CFG_TUSB_DEBUG >= 2
 	.name = "XID",
-#endif
 	.init = xboxOgInit,
 	.deinit = xboxOgDeinit,
 	.reset = xboxOgReset,
 	.open = xboxOgOpen,
 	.control_xfer_cb = xboxOgClassControlXfer,
 	.xfer_cb = xboxOgXfer,
+	.xfer_isr = nullptr,
 	.sof = nullptr,
 };
 
@@ -628,9 +621,10 @@ static void xboxOgApplyRemap(XboxOgInputReport &report, uint8_t code)
 	}
 }
 
-static void xboxOgBuildReport(XboxOgInputReport &report, const uint8_t *raw)
+static void xboxOgBuildReport(XboxOgInputReport &report, uint8_t slot)
 {
-	uint32_t buttons = btnsOf(raw);
+	const PuckInput &in = g_in[slot];
+	uint32_t buttons = in.buttons;
 
 	xboxOgNeutralReport(report);
 	if (buttons & TB_DUP)
@@ -668,12 +662,8 @@ static void xboxOgBuildReport(XboxOgInputReport &report, const uint8_t *raw)
 	if (buttons & TB_RB)
 		report.black = 0xFF;
 
-	report.left_trigger = trigU8(u16off(raw, 4));
-	report.right_trigger = trigU8(u16off(raw, 6));
-	if (buttons & TB_L2)
-		report.left_trigger = 0xFF;
-	if (buttons & TB_R2)
-		report.right_trigger = 0xFF;
+	report.left_trigger = in.lt;
+	report.right_trigger = in.rt;
 
 	const uint32_t paddle_buttons[] = { TB_L4, TB_R4, TB_L5, TB_R5 };
 
@@ -685,11 +675,8 @@ static void xboxOgBuildReport(XboxOgInputReport &report, const uint8_t *raw)
 
 	// Raw-report offsets, not slotSticks(): like mode_xinput this mode decodes 0x45 in place and never
 	// touches g_in. 16/18 = left pad X/Y, 22/24 = right pad X/Y.
-	int16_t lx = (int16_t)s16off(raw, 8), ly = (int16_t)s16off(raw, 10),
-		rx = (int16_t)s16off(raw, 12), ry = (int16_t)s16off(raw, 14);
-	padStickBlend(buttons, (int16_t)s16off(raw, 16),
-		      (int16_t)s16off(raw, 18), (int16_t)s16off(raw, 22),
-		      (int16_t)s16off(raw, 24), &lx, &ly, &rx, &ry);
+	int16_t lx, ly, rx, ry;
+	slotSticks(slot, &lx, &ly, &rx, &ry);
 	le16(reinterpret_cast<uint8_t *>(&report.left_x), lx);
 	le16(reinterpret_cast<uint8_t *>(&report.left_y), ly);
 	le16(reinterpret_cast<uint8_t *>(&report.right_x), rx);
@@ -735,15 +722,14 @@ static void xboxOgHandleRumble(void)
 	uint16_t low, high;
 	bool pending;
 	int8_t target;
-	uint32_t primask = __get_PRIMASK();
+	uint32_t primask = save_and_disable_interrupts();
 
-	__disable_irq();
 	pending = state.rumble_pending;
 	low = state.rumble_low;
 	high = state.rumble_high;
 	target = state.bond_slot;
 	state.rumble_pending = false;
-	__set_PRIMASK(primask);
+	restore_interrupts(primask);
 
 	if (!pending || target < 0 || !g_rumble)
 		return;
@@ -755,24 +741,22 @@ void XboxOgController::begin()
 	xboxOgClearSlot();
 	g_xboxOgNeutralMs = 0;
 	usbIdentity();
-	USBDevice.setConfigurationMaxPower(100);
+	TinyUSBDevice.setConfigurationMaxPower(100);
 	g_xboxOgInterface.begin();
 	usbTxRegisterDrain(xboxOgTxDrain);
 }
 
-void XboxOgController::onReport45(int slot, const uint8_t *rep, bool fresh,
-				  uint8_t bodyTlen)
+void XboxOgController::onInput(int slot, bool fresh)
 {
 	(void)fresh;
-	if (!rep || slot < 0 || slot >= NSLOT || bodyTlen < 18 ||
-	    (rep[0] != 0x45 && rep[0] != 0x42) ||
+	if (slot < 0 || slot >= NSLOT ||
 	    g_xboxOgSlot.bond_slot != slot)
 		return;
 
 	uint32_t generation = g_xboxOgGeneration;
 	XboxOgInputReport report;
 
-	xboxOgBuildReport(report, rep);
+	xboxOgBuildReport(report, (uint8_t)slot);
 	xboxOgPublishBondReport(report, slot, generation);
 }
 
@@ -794,14 +778,14 @@ void XboxOgController::task()
 
 void XboxOgController::usbIdentity()
 {
-	USBDevice.setID(0x045E, 0x0289);
+	TinyUSBDevice.setID(0x045E, 0x0289);
 	// A real Controller S is a full-speed USB 1.1 device (bcdUSB 1.10,
 	// bcdDevice 1.21). Set it explicitly.
-	USBDevice.setVersion(0x0110);
-	USBDevice.setDeviceVersion(0x0121);
+	TinyUSBDevice.setVersion(0x0110);
+	TinyUSBDevice.setDeviceVersion(0x0121);
 	// A real Controller S sends no string descriptors (iManufacturer /
 	// iProduct / iSerial = 0); hosts name it from usb.ids. TinyUSB pins
 	// those indices non-zero, so mirror what usb.ids shows for 045E:0289.
-	USBDevice.setManufacturerDescriptor("Microsoft Corp.");
-	USBDevice.setProductDescriptor("Xbox Controller S");
+	TinyUSBDevice.setManufacturerDescriptor("Microsoft Corp.");
+	TinyUSBDevice.setProductDescriptor("Xbox Controller S");
 }
