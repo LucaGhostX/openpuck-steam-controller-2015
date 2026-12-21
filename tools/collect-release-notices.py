@@ -11,9 +11,24 @@ output = Path(sys.argv[1]).resolve()
 config = json.loads(subprocess.check_output(
     ["arduino-cli", "config", "dump", "--format", "json"], text=True
 ))
-dirs = config["directories"]
-data = Path(dirs["data"])
-user = Path(dirs["user"])
+import os
+
+dirs = config.get("config", config).get("directories", {})
+
+if sys.platform == "win32":
+    default_data = Path(os.environ["LOCALAPPDATA"]) / "Arduino15"
+    default_user = Path.home() / "Documents" / "Arduino"
+elif sys.platform == "darwin":
+    default_data = Path.home() / "Library" / "Arduino15"
+    default_user = Path.home() / "Documents" / "Arduino"
+else:
+    default_data = Path.home() / ".arduino15"
+    default_user = Path.home() / "Arduino"
+
+data = Path(os.environ.get("ARDUINO_DIRECTORIES_DATA")
+            or dirs.get("data") or default_data)
+user = Path(os.environ.get("ARDUINO_DIRECTORIES_USER")
+            or dirs.get("user") or default_user)
 lock = json.loads((root / "build-dependencies.json").read_text())
 packages = data / "packages" / "rp2040"
 core = packages / "hardware" / "rp2040" / lock["rp2040_core"]["version"]
