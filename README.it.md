@@ -13,7 +13,18 @@ Fork sperimentale non ufficiale di [OpenPuck](https://github.com/safijari/openpu
 
 ## Hardware e installazione
 
-Servono un Pico RP2040, uno Steam Controller 2015 e il suo dongle USB. Collega le linee dati USB host a GPIO 2 (D+) e GPIO 3 (D−), con alimentazione USB VBUS a 5 V appropriata e massa comune. Non applicare 5 V ai GPIO. La porta USB nativa del Pico si collega al dispositivo di destinazione.
+Servono un Pico RP2040, uno Steam Controller 2015 e il suo dongle USB originale. Collega il dongle al Pico utilizzando un cavo USB adatto con connettore femmina oppure una porta USB femmina.
+
+| Segnale USB | Collegamento Pico |
+|---|---|
+| D+ | GP2 |
+| D− | GP3 |
+| VBUS | Alimentazione USB a 5 V appropriata |
+| GND | Massa comune (GND) |
+
+**Attenzione:** verifica il pinout e la polarità dell'alimentazione prima di collegarla. Non invertire VBUS e GND, non scambiare D+ e D− e non applicare mai 5 V ai GPIO.
+
+La porta USB nativa del Pico si collega al PC o alla console di destinazione.
 
 Scegli **Standard** per l’uso normale o **Debug** per le acquisizioni USB/trackpad opzionali. Entrambe mantengono le modalità controller, il configuratore e il supporto all’autenticazione PS4. Scarica `OpenPuck-Standard.uf2` o `OpenPuck-Debug.uf2` da una [release pubblicata](https://github.com/LucaGhostX/openpuck-steam-controller-2015/releases) quando disponibile oppure compilalo. Tieni premuto BOOTSEL mentre colleghi il Pico e copia `OpenPuck.uf2` su `RPI-RP2`. Gli aggiornamenti normali non richiedono la cancellazione della flash.
 
