@@ -39,3 +39,10 @@ jobs:
         env:
           DIAGNOSTICS: ${{ matrix.diagnostics }}
         run: bash tools/ci-build.sh "$DIAGNOSTICS"
+      - name: Upload firmware for testing
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: OpenPuck-${{ matrix.variant }}
+          path: release_assets/OpenPuck-${{ matrix.variant }}.uf2
+          if-no-files-found: error
+          retention-days: 7
