@@ -19,8 +19,10 @@ Servono un Pico RP2040, uno Steam Controller 2015 e il suo dongle USB originale.
 |---|---|
 | D+ | GP2 |
 | D− | GP3 |
-| VBUS | Alimentazione USB a 5 V appropriata |
-| GND | Massa comune (GND) |
+| VBUS | VBUS (5 V, pin fisico 40 sul Pico originale) |
+| GND | GND |
+
+Il pin VBUS riceve 5 V dalla porta USB nativa quando questa è alimentata. Se usi un clone del Pico, controlla il suo pinout: VBUS potrebbe essere indicato come 5V.
 
 **Attenzione:** verifica il pinout e la polarità dell'alimentazione prima di collegarla. Non invertire VBUS e GND, non scambiare D+ e D− e non applicare mai 5 V ai GPIO.
 

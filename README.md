@@ -19,8 +19,10 @@ Use an RP2040 Pico, a Steam Controller 2015 and its original USB dongle. Connect
 |---|---|
 | D+ | GP2 |
 | D− | GP3 |
-| VBUS | Appropriate 5 V USB supply |
-| GND | Common ground (GND) |
+| VBUS | VBUS (5 V, physical pin 40 on the original Pico) |
+| GND | GND |
+
+The VBUS pin receives 5 V from the powered native USB port. If you use a Pico clone, check its pinout: VBUS may be labelled 5V.
 
 **Warning:** Check the pinout and power supply polarity before connecting power. Do not reverse VBUS and GND, do not swap D+ and D−, and never apply 5 V to GPIO pins.
 
